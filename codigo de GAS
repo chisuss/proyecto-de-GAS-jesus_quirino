@@ -1,0 +1,931 @@
+/**
+ * ACTIVIDAD PRACTICA #1 - EQUIPO 4
+ * Monitoreo de Google Drive + extracción de datos de pólizas con IA (Ollama o Gemini).
+ *
+ * PESTAÑAS DEL MISMO ARCHIVO DE GOOGLE SHEETS:
+ *  - Estado: lista actual de archivos de Drive.
+ *  - Eventos: altas, modificaciones y retiradas/eliminaciones.
+ *  - Polizas: ID generado, nombre del archivo/póliza y datos de control.
+ *  - Datos_Poliza: campos obtenidos del JSON pedido por el profesor.
+ *
+ * CONFIGURACIÓN:
+ * 1) Conserva el ID correcto en CARPETA_ID.
+ * 2) En Apps Script > Servicios (+), agrega el servicio avanzado "Drive API".
+ * 3) Si usas Gemini: recarga la hoja y usa el menú Pólizas > Configurar clave de Gemini
+ *    (o guarda GEMINI_API_KEY en Configuración del proyecto > Propiedades del script).
+ *    Revisa también el nombre del modelo en GEMINI_MODELO.
+ * 4) Como ya instalaste el activador anteriormente, NO ejecutes instalarMonitoreo() otra vez.
+ * 5) Con Ollama: ejecuta probarOllama() para confirmar que el servidor responde.
+ * 6) Ejecuta reintentarPolizasConError() para volver a procesar las pólizas que salieron vacías.
+ *
+ * NOTA: "No se pudo conectar con Ollama... Dirección no disponible" significa que los servidores
+ * de Google (donde corre Apps Script) no pueden llegar a la IP del profe. No es carga de la IA.
+ * El servidor debe estar encendido y abierto a internet en el puerto 11434 (no solo dentro de la red
+ * de la universidad). Mientras tanto, con una API key de Gemini se usa Gemini como respaldo.
+ *
+ * CAMBIOS DE ESTA VERSIÓN (resumen):
+ *  - Se manda a la IA un texto más corto y enfocado (primeras páginas + renglones con datos clave)
+ *    para que llama3.2 no se pase de su ventana de contexto ni tarde demasiado.
+ *  - Ollama recibe un esquema JSON con las 9 claves y un límite de salida (num_predict),
+ *    así no responde "{}" ni se queda generando espacios hasta agotar el tiempo.
+ *  - Si la IA devuelve los 9 campos vacíos ya NO se marca como OK: se marca como error con el motivo.
+ *  - RFC y correo se completan con expresiones regulares cuando la IA no los encuentra.
+ *  - OCR en español para PDFs escaneados.
+ *  - Límite de tiempo por ejecución (Apps Script corta a los 6 min) y máximo de intentos por póliza.
+ *  - Los mensajes de error dicen qué IA falló (antes todo decía "Gemini").
+ */
+
+// Se conserva el ID usado en el proyecto que ya instalaste.
+const CARPETA_ID = '1modR2I1Uhz26IXhHpEkfTTdLFk3cetr-';
+const INTERVALO_MINUTOS = 5;
+const HOJA_ESTADO = 'Estado';
+const HOJA_EVENTOS = 'Eventos';
+const HOJA_CATALOGO_POLIZAS = 'Polizas';
+const HOJA_DATOS_POLIZA = 'Datos_Poliza';
+
+// Proveedor de IA: 'GEMINI' (para la entrega) u 'OLLAMA' (servidor del profe).
+// PARA PASAR A OLLAMA CON EL TÚNEL: cambia esta línea a 'OLLAMA' y pon la dirección
+// del túnel en OLLAMA_URL (más abajo). No hay que cambiar nada más.
+const PROVEEDOR_IA = 'OLLAMA';
+// Si Ollama no responde (servidor apagado o fuera de la red de la uni) y hay GEMINI_API_KEY,
+// la póliza se procesa con Gemini en lugar de quedar vacía.
+const USAR_GEMINI_SI_FALLA_OLLAMA = true;
+
+// --- Gemini ---
+// Copia el nombre EXACTO del modelo desde la lista de Google AI Studio. Si el nombre no existe,
+// Gemini responde HTTP 404 y la póliza queda con error.
+const GEMINI_MODELO = 'gemini-3.8-flash';
+const GEMINI_MODELOS_RESPALDO = [];
+const GEMINI_MAX_REINTENTOS = 4;          // reintentos por modelo si está saturado: esperas de 2, 4, 8 y 16 s
+const GEMINI_CODIGOS_REINTENTABLES = [429, 500, 503];
+
+// --- Ollama ---
+// Con el túnel queda así: 'https://algo-raro.trycloudflare.com/api/generate'
+// (la dirección cambia cada vez que se reinicia el túnel).
+// Túnel que dio el profe (la dirección cambia si él reinicia el túnel):
+const OLLAMA_URL = 'https://beijing-behind-lisa-developments.trycloudflare.com/ollama/api/generate';
+// Si el servidor pide clave, guárdala en Propiedades del script como OLLAMA_API_KEY (opcional).
+const OLLAMA_MODELO = 'llama3.2';
+// Ventana de contexto en tokens. El texto que se manda se recorta (MAX_CARACTERES_IA)
+// para que prompt + respuesta quepan con holgura.
+const OLLAMA_CONTEXTO = 8192;
+// Máximo de tokens que puede generar. El JSON de 9 campos ocupa ~200; esto evita que el
+// modelo se quede generando espacios en blanco hasta que Apps Script corte la conexión.
+const OLLAMA_MAX_TOKENS_RESPUESTA = 512;
+
+// --- Límites ---
+// Caracteres de la póliza que se mandan a la IA (~1 token por cada 3 caracteres en español).
+// Gemini acepta textos largos; llama3.2 necesita uno corto para no pasarse de su contexto.
+// Con Ollama el texto es corto a propósito: el túnel del profe corta la conexión a los 60 s
+// (HTTP 504) y el servidor tarda ~20 s por cada 1000 tokens de entrada.
+const MAX_CARACTERES_IA = PROVEEDOR_IA === 'GEMINI' ? 40000 : 5000;
+// Caracteres del inicio del documento que siempre se incluyen (ahí suelen venir los datos del cliente).
+const CARACTERES_INICIO_IA = PROVEEDOR_IA === 'GEMINI' ? 7000 : 3000;
+// Apps Script detiene cualquier ejecución a los 6 minutos. Se deja de iniciar pólizas nuevas
+// pasado este tiempo; las que falten se procesan en la siguiente revisión automática.
+const TIEMPO_MAX_EJECUCION_MS = 4.5 * 60 * 1000;
+// Intentos automáticos por póliza (por versión del archivo). Después hay que usar reintentarPolizasConError().
+const MAX_INTENTOS_POR_POLIZA = 3;
+
+const MIME_PDF = 'application/pdf';
+const MIME_ACCESO_DIRECTO = 'application/vnd.google-apps.shortcut';
+const MIME_GOOGLE_DOC = 'application/vnd.google-apps.document';
+
+const ENCABEZADOS_ESTADO = [
+  'ID', 'Nombre', 'Ultima modificacion', 'Tipo MIME', 'Enlace'
+];
+const ENCABEZADOS_EVENTOS = [
+  'Fecha de deteccion', 'Evento', 'Archivo', 'ID', 'Detalle', 'Enlace'
+];
+const ENCABEZADOS_CATALOGO_POLIZAS = [
+  'ID_Generado', 'Nombre_poliza_archivo', 'ID_Archivo_Drive',
+  'Fecha_modificacion_archivo', 'Fecha_extraccion', 'estado_extraccion', 'enlace_drive',
+  'Nombre_poliza_documento'
+];
+const ENCABEZADOS_DATOS_POLIZA = [
+  'ID_Generado', 'nombre_cliente', 'numero_poliza', 'rfc', 'telefono', 'correo',
+  'fecha_inicio', 'fecha_fin', 'monto_total', 'frecuencia_pago',
+  'json_extraido', 'estado_extraccion', 'fecha_extraccion'
+];
+const CAMPOS_JSON_POLIZA = [
+  'nombre_cliente', 'numero_poliza', 'rfc', 'telefono', 'correo',
+  'fecha_inicio', 'fecha_fin', 'monto_total', 'frecuencia_pago'
+];
+// Palabras que indican que un renglón trae alguno de los 9 datos (para no perderlos al recortar).
+const PALABRAS_CLAVE_POLIZA = /(p[oó]liza|contratante|asegurado|cliente|nombre|r\.?\s?f\.?\s?c|tel[eé]fono|tel\.|celular|correo|e-?mail|@|vigencia|desde|hasta|inicio|fin|vence|prima|total|importe|monto|pago|forma de pago|frecuencia|anual|semestral|trimestral|mensual)/i;
+
+/** Ejecutar una vez solamente si todavía NO está instalado el activador. */
+function instalarMonitoreo() {
+  const propiedades = PropertiesService.getScriptProperties();
+  if (propiedades.getProperty('MONITOR_INSTALADO') === 'SI') {
+    throw new Error('El monitoreo ya está instalado. No vuelvas a instalarlo.');
+  }
+
+  const libro = SpreadsheetApp.getActiveSpreadsheet();
+  if (!libro) throw new Error('Abre Apps Script desde Extensiones > Apps Script de Google Sheets.');
+
+  const carpeta = DriveApp.getFolderById(CARPETA_ID);
+  const estado = obtenerHoja_(libro, HOJA_ESTADO, ENCABEZADOS_ESTADO);
+  const eventos = obtenerHoja_(libro, HOJA_EVENTOS, ENCABEZADOS_EVENTOS);
+  const catalogo = obtenerHoja_(libro, HOJA_CATALOGO_POLIZAS, ENCABEZADOS_CATALOGO_POLIZAS);
+  const datos = obtenerHoja_(libro, HOJA_DATOS_POLIZA, ENCABEZADOS_DATOS_POLIZA);
+
+  const archivos = listarArchivos_(carpeta);
+  estado.clearContents();
+  estado.getRange(1, 1, 1, ENCABEZADOS_ESTADO.length).setValues([ENCABEZADOS_ESTADO]);
+  if (archivos.length) {
+    estado.getRange(2, 1, archivos.length, ENCABEZADOS_ESTADO.length).setValues(archivos);
+  }
+  formatearHojas_(estado, eventos, catalogo, datos);
+
+  ScriptApp.newTrigger('monitorearCarpeta')
+    .timeBased()
+    .everyMinutes(INTERVALO_MINUTOS)
+    .create();
+
+  propiedades.setProperty('MONITOR_INSTALADO', 'SI');
+  SpreadsheetApp.flush();
+  console.log('Monitoreo instalado. Archivos iniciales: ' + archivos.length);
+}
+
+/** Agrega el menú "Pólizas" en la hoja de cálculo cada vez que se abre. */
+function onOpen() {
+  SpreadsheetApp.getUi()
+    .createMenu('Pólizas')
+    .addItem('Configurar clave de Gemini', 'configurarClaveGemini')
+    .addItem('Reintentar pólizas con error', 'reintentarPolizasConError')
+    .addToUi();
+}
+
+/**
+ * Guarda la clave en propiedades del proyecto; no la escribe en el código ni en Sheets.
+ * Se ejecuta desde la HOJA (menú Pólizas > Configurar clave de Gemini), no desde el editor:
+ * el cuadro para pegar la clave solo puede aparecer en la hoja de cálculo.
+ */
+function configurarClaveGemini() {
+  let ui;
+  try {
+    ui = SpreadsheetApp.getUi();
+  } catch (error) {
+    throw new Error('Esta función muestra un cuadro en la hoja y no se puede ejecutar desde el editor. ' +
+      'Opción 1: recarga la hoja de cálculo y usa el menú Pólizas > Configurar clave de Gemini. ' +
+      'Opción 2: en Apps Script ve a Configuración del proyecto (engrane) > Propiedades del script > ' +
+      'Agregar propiedad, con nombre GEMINI_API_KEY y tu clave como valor.');
+  }
+  const resultado = ui.prompt(
+    'Configurar Gemini API',
+    'Pega tu API key de Google AI Studio. La clave se guardará en las propiedades del proyecto.',
+    ui.ButtonSet.OK_CANCEL
+  );
+  if (resultado.getSelectedButton() !== ui.Button.OK) return;
+  const clave = resultado.getResponseText().trim();
+  if (!clave) throw new Error('No se recibió una API key.');
+  PropertiesService.getScriptProperties().setProperty('GEMINI_API_KEY', clave);
+  ui.alert('API key guardada. Ejecuta monitorearCarpeta() para procesar los PDFs.');
+}
+
+/** Monitorea Drive y procesa PDFs nuevos o modificados. El activador existente usa esta función. */
+function monitorearCarpeta() {
+  const inicio = Date.now();
+  const propiedades = PropertiesService.getScriptProperties();
+  if (propiedades.getProperty('MONITOR_INSTALADO') !== 'SI') {
+    throw new Error('No se encontró la instalación del monitoreo.');
+  }
+
+  const bloqueo = LockService.getScriptLock();
+  if (!bloqueo.tryLock(10000)) {
+    console.log('Otra revisión sigue en curso.');
+    return;
+  }
+
+  try {
+    const libro = SpreadsheetApp.getActiveSpreadsheet();
+    if (!libro) throw new Error('No se encontró la hoja de cálculo vinculada.');
+    const estado = obtenerHoja_(libro, HOJA_ESTADO, ENCABEZADOS_ESTADO);
+    const eventos = obtenerHoja_(libro, HOJA_EVENTOS, ENCABEZADOS_EVENTOS);
+    const catalogo = obtenerHoja_(libro, HOJA_CATALOGO_POLIZAS, ENCABEZADOS_CATALOGO_POLIZAS);
+    const datos = obtenerHoja_(libro, HOJA_DATOS_POLIZA, ENCABEZADOS_DATOS_POLIZA);
+    const carpeta = DriveApp.getFolderById(CARPETA_ID);
+    const actuales = listarArchivos_(carpeta);
+
+    const anteriores = estado.getLastRow() > 1
+      ? estado.getRange(2, 1, estado.getLastRow() - 1, ENCABEZADOS_ESTADO.length).getValues()
+      : [];
+    const antesPorId = new Map(anteriores.map(fila => [String(fila[0]), fila]));
+    const ahoraPorId = new Map(actuales.map(fila => [String(fila[0]), fila]));
+    const cambios = [];
+    const fechaRevision = new Date();
+
+    actuales.forEach(archivo => {
+      const anterior = antesPorId.get(String(archivo[0]));
+      if (!anterior) {
+        cambios.push([fechaRevision, 'NUEVO', archivo[1], archivo[0],
+          'Archivo agregado a la carpeta.', archivo[4]]);
+      } else {
+        const fechaAnterior = new Date(anterior[2]).getTime();
+        const fechaActual = new Date(archivo[2]).getTime();
+        const cambio = fechaAnterior !== fechaActual ||
+          String(anterior[1]) !== String(archivo[1]) ||
+          String(anterior[3]) !== String(archivo[3]);
+        if (cambio) {
+          cambios.push([fechaRevision, 'MODIFICADO', archivo[1], archivo[0],
+            'Cambio de fecha, nombre o tipo de archivo.', archivo[4]]);
+        }
+      }
+    });
+
+    anteriores.forEach(archivo => {
+      if (!ahoraPorId.has(String(archivo[0]))) {
+        let tipo = 'NO LOCALIZADO';
+        let detalle = 'Pudo eliminarse definitivamente o cambiar el acceso.';
+        try {
+          const original = DriveApp.getFileById(String(archivo[0]));
+          if (original.isTrashed()) {
+            tipo = 'EN PAPELERA';
+            detalle = 'El archivo fue enviado a la papelera de Google Drive.';
+          } else {
+            tipo = 'RETIRADO';
+            detalle = 'Ya no pertenece a esta carpeta (posible traslado).';
+          }
+        } catch (error) {
+          // La falta de acceso no demuestra por sí sola una eliminación definitiva.
+        }
+        cambios.push([fechaRevision, tipo, archivo[1], archivo[0], detalle, archivo[4]]);
+      }
+    });
+
+    if (cambios.length) {
+      eventos.getRange(eventos.getLastRow() + 1, 1, cambios.length, ENCABEZADOS_EVENTOS.length)
+        .setValues(cambios);
+    }
+
+    const filasEstadoAnteriores = Math.max(0, estado.getLastRow() - 1);
+    if (filasEstadoAnteriores) {
+      estado.getRange(2, 1, filasEstadoAnteriores, ENCABEZADOS_ESTADO.length).clearContent();
+    }
+    if (actuales.length) {
+      estado.getRange(2, 1, actuales.length, ENCABEZADOS_ESTADO.length).setValues(actuales);
+    }
+    SpreadsheetApp.flush(); // guarda Estado/Eventos aunque la extracción tarde
+
+    procesarPolizas_(actuales, catalogo, datos, inicio);
+    formatearHojas_(estado, eventos, catalogo, datos);
+    SpreadsheetApp.flush();
+    console.log('Revisión completada. Cambios de Drive: ' + cambios.length);
+  } finally {
+    bloqueo.releaseLock();
+  }
+}
+
+/** Ejecuta manualmente la extracción sobre los PDFs que ya están en la carpeta. */
+function procesarPolizasExistentes() {
+  const inicio = Date.now();
+  const libro = SpreadsheetApp.getActiveSpreadsheet();
+  if (!libro) throw new Error('Abre Apps Script desde la hoja de cálculo.');
+  const carpeta = DriveApp.getFolderById(CARPETA_ID);
+  const catalogo = obtenerHoja_(libro, HOJA_CATALOGO_POLIZAS, ENCABEZADOS_CATALOGO_POLIZAS);
+  const datos = obtenerHoja_(libro, HOJA_DATOS_POLIZA, ENCABEZADOS_DATOS_POLIZA);
+  procesarPolizas_(listarArchivos_(carpeta), catalogo, datos, inicio);
+  formatearHojas_(
+    obtenerHoja_(libro, HOJA_ESTADO, ENCABEZADOS_ESTADO),
+    obtenerHoja_(libro, HOJA_EVENTOS, ENCABEZADOS_EVENTOS),
+    catalogo,
+    datos
+  );
+  SpreadsheetApp.flush();
+  console.log('Procesamiento manual terminado. Revisa Polizas y Datos_Poliza.');
+}
+
+/** Borra el contador de intentos y vuelve a procesar todas las pólizas que no están en OK. */
+function reintentarPolizasConError() {
+  const propiedades = PropertiesService.getScriptProperties();
+  Object.keys(propiedades.getProperties())
+    .filter(clave => clave.indexOf('INTENTOS_') === 0)
+    .forEach(clave => propiedades.deleteProperty(clave));
+  procesarPolizasExistentes();
+}
+
+function procesarPolizas_(archivos, catalogo, datos, inicio) {
+  const apiKey = obtenerClaveGemini_(false);
+  if (PROVEEDOR_IA === 'GEMINI' && !apiKey) {
+    console.log('Falta configurar GEMINI_API_KEY. El monitoreo de Drive sigue funcionando, pero no se extraen los campos de las pólizas.');
+    return;
+  }
+  const horaInicio = inicio || Date.now();
+
+  for (const archivo of archivos) {
+    if (!esPolizaPDF_(archivo)) continue;
+    if (Date.now() - horaInicio > TIEMPO_MAX_EJECUCION_MS) {
+      console.warn('Se alcanzó el tiempo máximo de esta ejecución. Las pólizas restantes se procesarán en la siguiente revisión.');
+      break;
+    }
+    try {
+      procesarUnaPoliza_(archivo, catalogo, datos, apiKey);
+    } catch (error) {
+      console.error('No se pudo procesar ' + archivo[1] + ': ' + error.message);
+      guardarErrorPoliza_(archivo, catalogo, datos, error);
+    }
+    SpreadsheetApp.flush(); // cada póliza queda guardada aunque la siguiente falle
+  }
+}
+
+/** Acepta PDFs y accesos directos que apuntan a un PDF. */
+function esPolizaPDF_(archivo) {
+  const mime = String(archivo[3]);
+  if (mime === MIME_PDF) return true;
+  if (mime !== MIME_ACCESO_DIRECTO) return false;
+  try {
+    return DriveApp.getFileById(String(archivo[0])).getTargetMimeType() === MIME_PDF;
+  } catch (error) {
+    console.warn('No se pudo revisar el acceso directo ' + archivo[1] + ': ' + error.message);
+    return false;
+  }
+}
+
+/** Si el ID es de un acceso directo, devuelve el archivo real al que apunta. */
+function resolverArchivo_(idArchivo) {
+  const archivo = DriveApp.getFileById(idArchivo);
+  if (archivo.getMimeType() !== MIME_ACCESO_DIRECTO) return archivo;
+  const destinoId = archivo.getTargetId();
+  if (!destinoId) throw new Error('El acceso directo no apunta a ningún archivo.');
+  return DriveApp.getFileById(destinoId);
+}
+
+/** Clave del contador de intentos; cambia si el archivo se modifica, así se reinicia solo. */
+function claveIntentos_(idArchivo, fechaModificacion) {
+  return 'INTENTOS_' + idArchivo + '_' + fechaModificacion.getTime();
+}
+
+function procesarUnaPoliza_(archivo, catalogo, datos, apiKey) {
+  const idArchivo = String(archivo[0]);
+  const fechaModificacion = new Date(archivo[2]);
+  const propiedades = PropertiesService.getScriptProperties();
+  const claveIntento = claveIntentos_(idArchivo, fechaModificacion);
+  let filaCatalogo = buscarFilaArchivoPoliza_(catalogo, idArchivo);
+
+  if (filaCatalogo > 0) {
+    const filaAnterior = catalogo.getRange(filaCatalogo, 1, 1, ENCABEZADOS_CATALOGO_POLIZAS.length).getValues()[0];
+    const ultimaModificacion = filaAnterior[3] ? new Date(filaAnterior[3]).getTime() : 0;
+    const estadoExtraccion = String(filaAnterior[5] || '');
+    const mismaVersion = ultimaModificacion === fechaModificacion.getTime();
+    if (mismaVersion && estadoExtraccion === 'OK') return;
+    const intentos = Number(propiedades.getProperty(claveIntento) || 0);
+    if (mismaVersion && intentos >= MAX_INTENTOS_POR_POLIZA) return; // no gastar tiempo en un PDF que siempre falla
+  }
+  propiedades.setProperty(claveIntento,
+    String(Number(propiedades.getProperty(claveIntento) || 0) + 1));
+
+  let idGenerado;
+  if (filaCatalogo > 0) {
+    idGenerado = String(catalogo.getRange(filaCatalogo, 1).getValue());
+    catalogo.getRange(filaCatalogo, 6).setValue('PROCESANDO');
+  } else {
+    // Se aparta el ID escribiendo la fila de inmediato. Así, si la IA falla,
+    // guardarErrorPoliza_ encuentra esta fila y no genera otro ID.
+    idGenerado = generarIdPoliza_(catalogo);
+    catalogo.appendRow([
+      idGenerado, archivo[1], idArchivo, fechaModificacion, new Date(), 'PROCESANDO', archivo[4], ''
+    ]);
+    filaCatalogo = catalogo.getLastRow();
+  }
+  SpreadsheetApp.flush();
+
+  const textoPoliza = extraerTextoPDF_(idArchivo, archivo[1]);
+  console.log(archivo[1] + ': ' + textoPoliza.length + ' caracteres extraídos del PDF.');
+  if (!textoPoliza || textoPoliza.trim().length < 50) {
+    throw new Error('No se pudo leer texto del PDF (' + (textoPoliza || '').length +
+      ' caracteres). Puede ser un escaneo borroso o protegido.');
+  }
+
+  const campos = extraerCamposConIA_(textoPoliza, apiKey);
+  const encontrados = CAMPOS_JSON_POLIZA.filter(c => campos[c] !== null).length;
+  if (encontrados === 0) {
+    throw new Error('La IA (' + PROVEEDOR_IA + ') respondió pero no encontró ningún dato. ' +
+      'Inicio del texto leído: ' + textoPoliza.substring(0, 120).replace(/\s+/g, ' '));
+  }
+
+  const nombrePolizaDocumento = extraerNombrePoliza_(textoPoliza);
+  const fechaExtraccion = new Date();
+  // OK aunque falten algunos datos (null = no viene en la póliza). El conteo queda en el registro.
+  const estadoFinal = 'OK';
+
+  // Hoja 1 de pólizas: solamente el identificador y los datos de control del archivo.
+  const filaCatalogoNueva = [
+    idGenerado, archivo[1], idArchivo, fechaModificacion, fechaExtraccion, estadoFinal, archivo[4], nombrePolizaDocumento || ''
+  ];
+  catalogo.getRange(filaCatalogo, 1, 1, filaCatalogoNueva.length).setValues([filaCatalogoNueva]);
+
+  // Hoja 2 de pólizas: solo los campos del JSON requerido por el profesor.
+  const filaDatos = [idGenerado]
+    .concat(CAMPOS_JSON_POLIZA.map(c => valorCelda_(campos[c])))
+    .concat([JSON.stringify(campos), estadoFinal, fechaExtraccion]);
+  const filaDatosExistente = buscarFilaPorIdGenerado_(datos, idGenerado);
+  if (filaDatosExistente > 0) {
+    datos.getRange(filaDatosExistente, 1, 1, filaDatos.length).setValues([filaDatos]);
+  } else {
+    datos.appendRow(filaDatos);
+  }
+  propiedades.deleteProperty(claveIntento);
+
+  console.log('Póliza procesada: ' + archivo[1] + ' | ID generado: ' + idGenerado +
+    ' | Campos encontrados: ' + encontrados + '/9 | Nombre de póliza: ' + (nombrePolizaDocumento || 'no encontrado'));
+}
+
+/** Extrae el título interno de la póliza sin alterar el JSON estricto de nueve campos del profesor. */
+function extraerNombrePoliza_(textoPoliza) {
+  const patrones = [
+    /nombre\s+de\s+la\s+p[oó]liza\s*[:：-]?\s*([^\r\n]+)/i,
+    /p[oó]liza\s+de\s+seguro\s*[:：-]?\s*([^\r\n]+)/i
+  ];
+  for (const patron of patrones) {
+    const coincidencia = String(textoPoliza || '').match(patron);
+    if (coincidencia && coincidencia[1]) {
+      const valor = coincidencia[1].replace(/\s{2,}/g, ' ').trim();
+      if (valor && !/^de\s+seguro$/i.test(valor)) return valor;
+    }
+  }
+  return '';
+}
+
+/** Importa el PDF como documento temporal (con OCR en español), obtiene el texto y borra el temporal. */
+function extraerTextoPDF_(idArchivo, nombreArchivo) {
+  const archivo = resolverArchivo_(idArchivo);
+  if (archivo.getMimeType() !== MIME_PDF) throw new Error('El archivo no es un PDF.');
+
+  let idTemporal = null;
+  try {
+    const nombreTemporal = 'TEMP_OCR_' + nombreArchivo + '_' + new Date().getTime();
+    const documentoTemporal = Drive.Files.create(
+      { name: nombreTemporal, mimeType: MIME_GOOGLE_DOC },
+      archivo.getBlob().setName(nombreArchivo),
+      { fields: 'id,name', ocrLanguage: 'es' }  // OCR en español para pólizas escaneadas
+    );
+    idTemporal = documentoTemporal.id;
+    return DocumentApp.openById(idTemporal).getBody().getText().trim();
+  } catch (error) {
+    throw new Error('Drive no pudo convertir el PDF a texto: ' + error.message);
+  } finally {
+    if (idTemporal) {
+      try {
+        DriveApp.getFileById(idTemporal).setTrashed(true);
+      } catch (error) {
+        console.warn('No se pudo enviar el documento temporal a la papelera: ' + error.message);
+      }
+    }
+  }
+}
+
+/**
+ * Reduce el texto para la IA: el inicio del documento (datos del cliente, vigencia, primas)
+ * más los renglones del resto que contienen palabras clave. Las pólizas reales (GNP, etc.)
+ * traen muchas páginas de condiciones generales que solo confunden a un modelo pequeño.
+ */
+function prepararTextoParaIA_(textoPoliza) {
+  const limpio = String(textoPoliza)
+    .replace(/[ \t ]+/g, ' ')
+    .replace(/\n\s*\n+/g, '\n')
+    .trim();
+  if (limpio.length <= MAX_CARACTERES_IA) return limpio;
+
+  let resultado = limpio.substring(0, CARACTERES_INICIO_IA);
+  const resto = limpio.substring(CARACTERES_INICIO_IA).split('\n');
+  for (const renglon of resto) {
+    if (resultado.length >= MAX_CARACTERES_IA) break;
+    if (renglon.length < 300 && PALABRAS_CLAVE_POLIZA.test(renglon)) {
+      resultado += '\n' + renglon.trim();
+    }
+  }
+  return resultado.substring(0, MAX_CARACTERES_IA);
+}
+
+/** Envía el texto al modelo y devuelve exactamente los nueve campos del prompt del profesor. */
+function extraerCamposConIA_(textoPoliza, apiKey) {
+  const esquemaEjemplo = {
+    nombre_cliente: 'string o null',
+    numero_poliza: 'string o null',
+    rfc: 'string o null',
+    telefono: 'string o null',
+    correo: 'string o null',
+    fecha_inicio: 'DD/MM/YYYY o null',
+    fecha_fin: 'DD/MM/YYYY o null',
+    monto_total: 'string o null',
+    frecuencia_pago: 'string o null'
+  };
+  const textoIA = prepararTextoParaIA_(textoPoliza);
+  // Las instrucciones van al inicio Y al final: si el modelo recorta el texto, no pierde la tarea.
+  const prompt = [
+    'Extrae la información de la póliza y responde EXCLUSIVAMENTE con un objeto JSON.',
+    'NO escribas introducciones, NO escribas explicaciones, NO pongas texto fuera del JSON.',
+    'Si no encuentras un dato, pon null. No inventes información ni la deduzcas si no está en el texto.',
+    'Usa exactamente las claves del formato requerido: no agregues ni elimines claves.',
+    'Las fechas deben contener solo números y barras, en formato DD/MM/YYYY. Si no se puede determinar, usa null.',
+    'Todos los valores encontrados deben ser cadenas de texto, salvo null cuando falte el dato.',
+    'nombre_cliente es el contratante o asegurado titular. fecha_inicio y fecha_fin son la vigencia de la póliza.',
+    'Formato JSON requerido:',
+    JSON.stringify(esquemaEjemplo, null, 2),
+    'Texto de la póliza:',
+    '"""',
+    textoIA,
+    '"""',
+    'Responde ahora solo con el JSON de las 9 claves: ' + CAMPOS_JSON_POLIZA.join(', ') + '.'
+  ].join('\n\n');
+
+  let textoRespuesta;
+  if (PROVEEDOR_IA === 'OLLAMA') {
+    try {
+      textoRespuesta = llamarOllama_(prompt);
+    } catch (error) {
+      // Respaldo: si el servidor del profe no está disponible y hay API key de Gemini, se usa Gemini.
+      if (!USAR_GEMINI_SI_FALLA_OLLAMA || !apiKey) throw error;
+      console.warn('Ollama falló (' + error.message + '). Se usa Gemini como respaldo.');
+      textoRespuesta = llamarGeminiTexto_(prompt, apiKey);
+    }
+  } else {
+    textoRespuesta = llamarGeminiTexto_(prompt, apiKey);
+  }
+  if (!textoRespuesta || !textoRespuesta.trim()) {
+    throw new Error('La IA (' + PROVEEDOR_IA + ') devolvió una respuesta vacía.');
+  }
+
+  const objeto = interpretarJSON_(textoRespuesta);
+
+  const salida = {};
+  CAMPOS_JSON_POLIZA.forEach(campo => {
+    const valor = Object.prototype.hasOwnProperty.call(objeto, campo) ? objeto[campo] : null;
+    if (esVacio_(valor)) {
+      salida[campo] = null;
+    } else if (campo === 'fecha_inicio' || campo === 'fecha_fin') {
+      salida[campo] = normalizarFecha_(String(valor));
+    } else {
+      salida[campo] = String(valor).trim();
+    }
+  });
+  return completarConRegex_(salida, textoPoliza);
+}
+
+/** Convierte la respuesta en objeto aunque venga con ```json, texto extra o anidada un nivel. */
+function interpretarJSON_(textoRespuesta) {
+  let texto = String(textoRespuesta).replace(/```json/gi, '').replace(/```/g, '').trim();
+  const inicio = texto.indexOf('{');
+  const fin = texto.lastIndexOf('}');
+  if (inicio >= 0 && fin > inicio) texto = texto.substring(inicio, fin + 1);
+
+  let objeto;
+  try {
+    objeto = JSON.parse(texto);
+  } catch (error) {
+    throw new Error('La respuesta de la IA (' + PROVEEDOR_IA + ') no fue JSON válido: ' + texto.substring(0, 200));
+  }
+  if (!objeto || typeof objeto !== 'object') {
+    throw new Error('La IA (' + PROVEEDOR_IA + ') no devolvió un objeto JSON: ' + texto.substring(0, 200));
+  }
+  // Algunos modelos responden {"poliza": {...}}: se toma el objeto interno.
+  const tieneClaves = CAMPOS_JSON_POLIZA.some(c => Object.prototype.hasOwnProperty.call(objeto, c));
+  if (!tieneClaves) {
+    const interno = Object.keys(objeto).map(k => objeto[k])
+      .find(v => v && typeof v === 'object' && CAMPOS_JSON_POLIZA.some(c => Object.prototype.hasOwnProperty.call(v, c)));
+    if (interno) return interno;
+  }
+  return objeto;
+}
+
+function esVacio_(valor) {
+  if (valor === undefined || valor === null) return true;
+  const texto = String(valor).trim().toLowerCase();
+  return texto === '' || texto === 'null' || texto === 'n/a' || texto === 'na' ||
+    texto === 'none' || texto === 'no disponible' || texto === 'no encontrado' || texto === 'string o null';
+}
+
+/** Rellena RFC y correo con expresiones regulares si la IA los dejó en null (son formatos fijos). */
+function completarConRegex_(campos, textoPoliza) {
+  const texto = String(textoPoliza || '');
+  if (!campos.rfc) {
+    const rfc = texto.toUpperCase().match(/\b[A-ZÑ&]{3,4}\d{6}[A-Z0-9]{3}\b/);
+    if (rfc) campos.rfc = rfc[0];
+  }
+  if (!campos.correo) {
+    const correo = texto.match(/[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/);
+    if (correo) campos.correo = correo[0];
+  }
+  return campos;
+}
+
+/** Envía el prompt al servidor Ollama y devuelve el texto generado. */
+function llamarOllama_(prompt) {
+  // Esquema estructurado (Ollama 0.5 o más nuevo): obliga a responder con las 9 claves.
+  const esquema = {
+    type: 'object',
+    properties: CAMPOS_JSON_POLIZA.reduce((p, c) => { p[c] = { type: 'string' }; return p; }, {}),
+    required: CAMPOS_JSON_POLIZA
+  };
+  try {
+    return llamarOllamaFormato_(prompt, esquema);
+  } catch (error) {
+    // Si el servidor es una versión vieja que no acepta esquemas, se usa el modo JSON simple.
+    if (/HTTP (400|500)/.test(error.message)) {
+      console.warn('Ollama no aceptó el esquema, se reintenta con format=json. ' + error.message);
+      return llamarOllamaFormato_(prompt, 'json');
+    }
+    throw error;
+  }
+}
+
+function llamarOllamaFormato_(prompt, formato) {
+  const inicio = Date.now();
+  let respuesta;
+  try {
+    respuesta = UrlFetchApp.fetch(OLLAMA_URL, {
+      method: 'post',
+      contentType: 'application/json',
+      headers: encabezadosOllama_(),
+      payload: JSON.stringify({
+        model: OLLAMA_MODELO,
+        prompt: prompt,
+        stream: true,                            // manda la respuesta por partes: el túnel no se queda esperando en silencio
+        format: formato,
+        keep_alive: '30m',                       // deja el modelo cargado entre pólizas
+        options: {
+          temperature: 0,
+          num_ctx: OLLAMA_CONTEXTO,
+          num_predict: OLLAMA_MAX_TOKENS_RESPUESTA
+        }
+      }),
+      muteHttpExceptions: true
+    });
+  } catch (error) {
+    const segundos = Math.round((Date.now() - inicio) / 1000);
+    throw new Error('Ollama no respondió (' + segundos + ' s): ' + error.message +
+      '. Si tardó mucho, el servidor está lento o caído; si fue inmediato, no hay conexión a ' + OLLAMA_URL);
+  }
+  const codigo = respuesta.getResponseCode();
+  const cuerpo = respuesta.getContentText();
+  if (codigo < 200 || codigo >= 300) {
+    const pista = codigo === 401 || codigo === 403
+      ? ' (el servidor pide clave: guárdala en Propiedades del script como OLLAMA_API_KEY)'
+      : codigo === 404 ? ' (revisa la ruta en OLLAMA_URL o el nombre del modelo con listarModelosOllama())'
+      : codigo === 504 ? ' (el túnel cortó por tardar más de 60 s: baja MAX_CARACTERES_IA)' : '';
+    throw new Error('Ollama respondió HTTP ' + codigo + pista + ': ' + cuerpo.substring(0, 300));
+  }
+  // Con stream: true llega un JSON por renglón; se juntan los pedazos de "response".
+  let texto = '';
+  let datos = {};
+  const renglones = cuerpo.split('\n').filter(r => r.trim());
+  for (const renglon of renglones) {
+    let parte;
+    try {
+      parte = JSON.parse(renglon);
+    } catch (error) {
+      throw new Error('La dirección de Ollama no devolvió JSON (¿ruta equivocada o túnel caído?): ' + cuerpo.substring(0, 200));
+    }
+    if (parte.error) throw new Error('Ollama respondió con error: ' + parte.error);
+    texto += parte.response || '';
+    if (parte.done) datos = parte;
+  }
+  datos.response = texto;
+  console.log('Ollama: ' + Math.round((Date.now() - inicio) / 1000) + ' s, tokens de entrada: ' +
+    datos.prompt_eval_count + '/' + OLLAMA_CONTEXTO + ', tokens de salida: ' + datos.eval_count +
+    ', fin: ' + datos.done_reason);
+  if (datos.prompt_eval_count && datos.prompt_eval_count >= OLLAMA_CONTEXTO - 50) {
+    console.warn('El texto llenó la ventana de contexto; Ollama pudo recortar el inicio del prompt. Baja MAX_CARACTERES_IA.');
+  }
+  return datos.response || '';
+}
+
+/**
+ * Lee la API key de Gemini de las Propiedades del script. Tolera espacios en el nombre o el valor.
+ * Si obligatoria es true y no la encuentra, explica qué propiedades sí existen (solo nombres, nunca valores).
+ */
+function obtenerClaveGemini_(obligatoria) {
+  const propiedades = PropertiesService.getScriptProperties().getProperties();
+  const nombre = Object.keys(propiedades).find(k => k.trim().toUpperCase() === 'GEMINI_API_KEY');
+  const clave = nombre ? String(propiedades[nombre]).trim() : '';
+  if (!clave && obligatoria) {
+    throw new Error('No se encontró la propiedad GEMINI_API_KEY en Propiedades del script. ' +
+      'Propiedades que sí existen: [' + Object.keys(propiedades).join(', ') + ']. ' +
+      'Revisa que el nombre sea exactamente GEMINI_API_KEY y que hayas dado clic en "Guardar propiedades del script".');
+  }
+  return clave || null;
+}
+
+/** Envía el prompt a Gemini (con reintentos) y devuelve el texto generado. */
+function llamarGeminiTexto_(prompt, apiKey) {
+  const cuerpo = llamarGeminiConReintentos_({
+    contents: [{ role: 'user', parts: [{ text: prompt }] }],
+    generationConfig: { temperature: 0, responseMimeType: 'application/json' }
+  }, apiKey);
+  const r = JSON.parse(cuerpo);
+  return r && r.candidates && r.candidates[0] && r.candidates[0].content &&
+    r.candidates[0].content.parts && r.candidates[0].content.parts[0]
+    ? r.candidates[0].content.parts[0].text : '';
+}
+
+/** Agrega la clave del servidor Ollama si existe en Propiedades del script (OLLAMA_API_KEY). */
+function encabezadosOllama_() {
+  const clave = PropertiesService.getScriptProperties().getProperty('OLLAMA_API_KEY');
+  return clave ? { Authorization: 'Bearer ' + clave.trim() } : {};
+}
+
+/** Ejecútala para ver qué modelos tiene el servidor del profe (para poner el nombre exacto en OLLAMA_MODELO). */
+function listarModelosOllama() {
+  const urlModelos = OLLAMA_URL.replace(/\/api\/generate\/?$/, '/api/tags');
+  const respuesta = UrlFetchApp.fetch(urlModelos, { headers: encabezadosOllama_(), muteHttpExceptions: true });
+  console.log('GET ' + urlModelos + ' -> HTTP ' + respuesta.getResponseCode());
+  console.log(respuesta.getContentText().substring(0, 2000));
+}
+
+/** Ejecútala sola para comprobar que Apps Script alcanza el servidor Ollama. */
+function probarOllama() {
+  const texto = llamarOllamaFormato_('Responde solo este JSON: {"ok": "si"}', 'json');
+  console.log('Ollama respondió: ' + texto);
+}
+
+/** Ejecútala para probar la extracción completa con el primer PDF de la carpeta, sin escribir en la hoja. */
+function probarExtraccionPrimerPDF() {
+  const archivo = listarArchivos_(DriveApp.getFolderById(CARPETA_ID)).find(esPolizaPDF_);
+  if (!archivo) throw new Error('No hay PDFs en la carpeta.');
+  const texto = extraerTextoPDF_(String(archivo[0]), archivo[1]);
+  console.log('Archivo: ' + archivo[1] + ' | caracteres leídos: ' + texto.length);
+  console.log('Texto enviado a la IA (inicio): ' + prepararTextoParaIA_(texto).substring(0, 1500));
+  const apiKey = obtenerClaveGemini_(PROVEEDOR_IA === 'GEMINI');
+  console.log('Resultado: ' + JSON.stringify(extraerCamposConIA_(texto, apiKey), null, 2));
+}
+
+/**
+ * Llama a Gemini y, si está saturado (503/429/500), espera y reintenta
+ * con el modelo principal y luego con los de respaldo. Devuelve el cuerpo de la respuesta.
+ */
+function llamarGeminiConReintentos_(payload, apiKey) {
+  apiKey = apiKey || obtenerClaveGemini_(true);
+  const modelos = [GEMINI_MODELO].concat(GEMINI_MODELOS_RESPALDO);
+  let ultimoError = '';
+
+  for (const modelo of modelos) {
+    const url = 'https://generativelanguage.googleapis.com/v1beta/models/' + modelo + ':generateContent';
+    for (let intento = 0; intento <= GEMINI_MAX_REINTENTOS; intento++) {
+      const respuesta = UrlFetchApp.fetch(url, {
+        method: 'post',
+        contentType: 'application/json',
+        headers: { 'x-goog-api-key': apiKey },
+        payload: JSON.stringify(payload),
+        muteHttpExceptions: true
+      });
+      const codigo = respuesta.getResponseCode();
+      const cuerpo = respuesta.getContentText();
+
+      if (codigo >= 200 && codigo < 300) {
+        if (intento > 0 || modelo !== GEMINI_MODELO) {
+          console.log('Gemini respondió con ' + modelo + ' en el intento ' + (intento + 1) + '.');
+        }
+        return cuerpo;
+      }
+
+      ultimoError = 'HTTP ' + codigo + ' (' + modelo + '): ' + cuerpo.substring(0, 300);
+      if (codigo === 404) {
+        // Modelo inexistente o retirado: se prueba el siguiente de la lista (si hay).
+        console.warn('Gemini no reconoce el modelo "' + modelo + '". Se prueba el siguiente modelo si existe.');
+        break;
+      }
+      if (codigo === 429 && /quota/i.test(cuerpo)) {
+        // Se acabó la cuota gratuita: esperar unos segundos no sirve.
+        throw new Error('Se agotó la cuota de Gemini (HTTP 429). Revisa tu uso en https://ai.dev/rate-limit o espera a que se reinicie.');
+      }
+      if (GEMINI_CODIGOS_REINTENTABLES.indexOf(codigo) === -1) {
+        // 400, 403...: es un error de configuración, reintentar no sirve.
+        throw new Error('Gemini API respondió ' + ultimoError);
+      }
+      if (intento === GEMINI_MAX_REINTENTOS) break;
+      const espera = 2000 * Math.pow(2, intento);
+      console.warn('Gemini saturado (' + modelo + '). Reintento en ' + (espera / 1000) + ' s.');
+      Utilities.sleep(espera);
+    }
+  }
+  if (/^HTTP 404/.test(ultimoError)) {
+    throw new Error('Ningún modelo de Gemini configurado existe. Cambia GEMINI_MODELO por el nombre que indique ' +
+      'Google AI Studio (o el que sugiera este mensaje). ' + ultimoError);
+  }
+  throw new Error('Gemini sigue saturado tras varios reintentos. Se volverá a intentar en la siguiente revisión. ' + ultimoError);
+}
+
+/** Convierte fechas comunes de pólizas mexicanas a DD/MM/YYYY. */
+function normalizarFecha_(valor) {
+  const meses = {
+    ene: 1, enero: 1, feb: 2, febrero: 2, mar: 3, marzo: 3, abr: 4, abril: 4, may: 5, mayo: 5,
+    jun: 6, junio: 6, jul: 7, julio: 7, ago: 8, agosto: 8, sep: 9, sept: 9, septiembre: 9,
+    oct: 10, octubre: 10, nov: 11, noviembre: 11, dic: 12, diciembre: 12
+  };
+  const dosDigitos = n => ('0' + n).slice(-2);
+  const texto = String(valor).trim().toLowerCase();
+  let match = texto.match(/^(\d{1,2})[\/\-.](\d{1,2})[\/\-.](\d{4})$/);
+  if (match) return dosDigitos(match[1]) + '/' + dosDigitos(match[2]) + '/' + match[3];
+  match = texto.match(/^(\d{4})[\/\-.](\d{1,2})[\/\-.](\d{1,2})/);
+  if (match) return dosDigitos(match[3]) + '/' + dosDigitos(match[2]) + '/' + match[1];
+  // 15/ENE/2025, 15-ene-2025, 15 de enero de 2025
+  match = texto.match(/^(\d{1,2})(?:\s+de\s+|[\/\-.\s]+)([a-záéíóú]+)\.?(?:\s+de\s+|[\/\-.\s]+)(\d{4})$/);
+  if (match && meses[match[2]]) return dosDigitos(match[1]) + '/' + dosDigitos(meses[match[2]]) + '/' + match[3];
+  return null;
+}
+
+function guardarErrorPoliza_(archivo, catalogo, datos, error) {
+  const idArchivo = String(archivo[0]);
+  let filaCatalogo = buscarFilaArchivoPoliza_(catalogo, idArchivo);
+  const idGenerado = filaCatalogo > 0
+    ? String(catalogo.getRange(filaCatalogo, 1).getValue())
+    : generarIdPoliza_(catalogo);
+  const fechaExtraccion = new Date();
+  const intentos = PropertiesService.getScriptProperties()
+    .getProperty(claveIntentos_(idArchivo, new Date(archivo[2]))) || '1';
+  const mensaje = 'ERROR (intento ' + intentos + '/' + MAX_INTENTOS_POR_POLIZA + '): ' +
+    String(error.message).substring(0, 400);
+  const filaCatalogoError = [
+    idGenerado, archivo[1], idArchivo, new Date(archivo[2]), fechaExtraccion, mensaje, archivo[4], ''
+  ];
+  if (filaCatalogo > 0) {
+    catalogo.getRange(filaCatalogo, 1, 1, filaCatalogoError.length).setValues([filaCatalogoError]);
+  } else {
+    catalogo.appendRow(filaCatalogoError);
+  }
+
+  const filaDatosExistente = buscarFilaPorIdGenerado_(datos, idGenerado);
+  if (filaDatosExistente > 0) {
+    // Conserva campos previamente extraídos y marca el último intento como error.
+    datos.getRange(filaDatosExistente, 12).setValue(mensaje);
+    datos.getRange(filaDatosExistente, 13).setValue(fechaExtraccion);
+  } else {
+    datos.appendRow([idGenerado, '', '', '', '', '', '', '', '', '', '', mensaje, fechaExtraccion]);
+  }
+}
+
+function buscarFilaArchivoPoliza_(catalogo, idArchivo) {
+  if (catalogo.getLastRow() < 2) return 0;
+  const ids = catalogo.getRange(2, 3, catalogo.getLastRow() - 1, 1).getDisplayValues();
+  for (let i = 0; i < ids.length; i++) {
+    if (String(ids[i][0]) === String(idArchivo)) return i + 2;
+  }
+  return 0;
+}
+
+function buscarFilaPorIdGenerado_(hoja, idGenerado) {
+  if (hoja.getLastRow() < 2) return 0;
+  const ids = hoja.getRange(2, 1, hoja.getLastRow() - 1, 1).getDisplayValues();
+  for (let i = 0; i < ids.length; i++) {
+    if (String(ids[i][0]) === String(idGenerado)) return i + 2;
+  }
+  return 0;
+}
+
+function generarIdPoliza_(catalogo) {
+  const propiedades = PropertiesService.getScriptProperties();
+  let maximo = Number(propiedades.getProperty('ULTIMO_ID_POLIZA') || 0);
+  if (catalogo.getLastRow() > 1) {
+    const ids = catalogo.getRange(2, 1, catalogo.getLastRow() - 1, 1).getDisplayValues();
+    ids.forEach(fila => {
+      const match = String(fila[0]).match(/^POL-(\d+)$/);
+      if (match) maximo = Math.max(maximo, Number(match[1]));
+    });
+  }
+  maximo++;
+  propiedades.setProperty('ULTIMO_ID_POLIZA', String(maximo));
+  return 'POL-' + String(maximo).padStart(5, '0');
+}
+
+function listarArchivos_(carpeta) {
+  const archivos = [];
+  const iterador = carpeta.getFiles();
+  while (iterador.hasNext()) {
+    const archivo = iterador.next();
+    if (archivo.isTrashed()) continue;
+    archivos.push([
+      archivo.getId(), archivo.getName(), archivo.getLastUpdated(),
+      archivo.getMimeType(), archivo.getUrl()
+    ]);
+  }
+  return archivos;
+}
+
+function obtenerHoja_(libro, nombre, encabezados) {
+  let hoja = libro.getSheetByName(nombre);
+  if (!hoja) hoja = libro.insertSheet(nombre);
+  hoja.getRange(1, 1, 1, encabezados.length).setValues([encabezados]);
+  hoja.setFrozenRows(1);
+  return hoja;
+}
+
+function formatearHojas_(estado, eventos, catalogo, datos) {
+  [estado, eventos, catalogo, datos].forEach(hoja => {
+    hoja.setFrozenRows(1);
+    if (hoja.getLastColumn() > 0) {
+      hoja.getRange(1, 1, 1, hoja.getLastColumn()).setFontWeight('bold');
+      hoja.autoResizeColumns(1, hoja.getLastColumn());
+    }
+  });
+  estado.getRange('C:C').setNumberFormat('dd/mm/yyyy hh:mm:ss');
+  eventos.getRange('A:A').setNumberFormat('dd/mm/yyyy hh:mm:ss');
+  catalogo.getRange('D:E').setNumberFormat('dd/mm/yyyy hh:mm:ss');
+  datos.getRange('M:M').setNumberFormat('dd/mm/yyyy hh:mm:ss');
+  // Texto plano para que Sheets no convierta teléfonos, números de póliza o fechas.
+  datos.getRange('B:K').setNumberFormat('@');
+}
+
+function valorCelda_(valor) {
+  return valor === null || valor === undefined ? '' : String(valor);
+}
