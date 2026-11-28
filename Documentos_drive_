@@ -1,0 +1,48 @@
+# Archivador de Pólizas de Seguro
+
+Proyecto de Computación en la Nube (UABC), Equipo 4.
+Sistema que organiza automáticamente pólizas de seguro usando **Google Apps Script**, **Google Drive** y **Google Sheets**, con extracción de datos mediante IA (Gemini).
+
+## ¿Cómo funciona?
+1. El usuario sube una póliza (PDF o imagen) a una carpeta de Google Drive.
+2. Apps Script detecta el archivo nuevo y lee su contenido.
+3. La IA extrae los datos principales (número de póliza, asegurado, aseguradora, tipo, vigencia, prima, etc.).
+4. Los datos se registran en una hoja de cálculo y el archivo se ordena en su carpeta correspondiente.
+
+## Enlaces
+- Hoja de cálculo: (https://docs.google.com/spreadsheets/d/1kcbfQHaVcXj-Io8tN7MBhiXgzxA6QB95heX7tKsDEpM/edit?usp=sharing)
+- Carpeta de Drive de ejemplo: (https://drive.google.com/drive/folders/1modR2I1Uhz26IXhHpEkfTTdLFk3cetr-?usp=drive_link)
+
+
+## Tecnologías
+- Google Apps Script (JavaScript)
+- Google Drive API
+- Google Sheets
+- Gemini API (extracción de datos)
+
+## Estructura del repositorio
+| Archivo | Descripción |
+|---|---|
+| `Code.gs` | Código principal del archivador |
+| `appsscript.json` | Manifiesto del proyecto (permisos y configuración) |
+| `README.md` | Este documento |
+
+## Instalación
+1. Crea una carpeta en Google Drive para las pólizas y copia su ID.
+2. Crea una hoja de cálculo nueva y copia su ID.
+3. En [script.google.com](https://script.google.com) crea un proyecto y pega el contenido de `Code.gs`.
+4. En **Configuración del proyecto > Propiedades del script** agrega:
+   - `GEMINI_API_KEY`: tu clave de Gemini
+   - `FOLDER_ID`: ID de la carpeta de Drive
+   - `SHEET_ID`: ID de la hoja de cálculo
+5. Ejecuta la función principal una vez para autorizar permisos.
+6. Configura un activador (trigger) por tiempo para que revise la carpeta automáticamente.
+
+## Trabajo futuro
+- Usar el servidor Ollama de la universidad mediante un túnel (cloudflared/ngrok) en lugar de Gemini.
+
+## Autores
+- Jesús Hernández Hernández
+- Quirino garcia gomez
+
+Universidad Autónoma de Baja California, [6to semestre 2026-2]
